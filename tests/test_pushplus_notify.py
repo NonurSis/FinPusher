@@ -28,13 +28,15 @@ class ContentTests(unittest.TestCase):
         content = notifier.build_content(successful_quotes(), {}, self.now)
 
         self.assertIn("3小时行情通知", content)
-        self.assertIn("2026-07-15 14:30:00", content)
+        self.assertIn("2026年07月15日 14:30", content)
         for asset in notifier.ASSETS:
             self.assertIn(asset["name"], content)
             self.assertIn(asset["symbol"], content)
         self.assertIn("933.21", content)
-        self.assertIn("人民币/克", content)
-        self.assertIn("闭市（最近收盘）；行情", content)
+        self.assertIn("/克", content)
+        self.assertIn("闭市（最近收盘）", content)
+        self.assertIn("市场速览", content)
+        self.assertNotIn("<table", content)
 
     def test_single_failure_is_marked_without_hiding_other_assets(self):
         quotes = successful_quotes()
@@ -42,7 +44,8 @@ class ContentTests(unittest.TestCase):
 
         content = notifier.build_content(quotes, {"KOID": "temporary error"}, self.now)
 
-        self.assertIn("| KOID ETF | KOID | **获取失败** | USD | -- |", content)
+        self.assertIn("KOID ETF", content)
+        self.assertIn("获取失败", content)
         self.assertIn("120,345.67", content)
         self.assertIn("temporary error", content)
         self.assertNotIn("本次所有行情均获取失败", content)
@@ -52,8 +55,19 @@ class ContentTests(unittest.TestCase):
 
         content = notifier.build_content({}, errors, self.now)
 
-        self.assertEqual(content.count("**获取失败**"), len(notifier.ASSETS))
+        self.assertEqual(content.count(">获取失败<"), len(notifier.ASSETS))
         self.assertIn("本次所有行情均获取失败", content)
+
+    def test_failure_reason_is_escaped_for_html(self):
+        quotes = successful_quotes()
+        quotes.pop("KOID")
+
+        content = notifier.build_content(
+            quotes, {"KOID": "<script>alert('x')</script>"}, self.now
+        )
+
+        self.assertNotIn("<script>", content)
+        self.assertIn("&lt;script&gt;", content)
 
 
 class QuoteTests(unittest.TestCase):
@@ -180,7 +194,7 @@ class QuoteTests(unittest.TestCase):
 
 class NotificationTests(unittest.TestCase):
     @patch.object(notifier.requests, "post")
-    def test_send_notification_posts_markdown_payload(self, post):
+    def test_send_notification_posts_html_payload(self, post):
         response = Mock()
         response.json.return_value = {"code": 200, "msg": "success"}
         post.return_value = response
@@ -194,7 +208,7 @@ class NotificationTests(unittest.TestCase):
                 "token": "token",
                 "title": "title",
                 "content": "content",
-                "template": "markdown",
+                "template": "html",
             },
             timeout=notifier.REQUEST_TIMEOUT_SECONDS,
         )

@@ -6,6 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from html import escape
 
 import requests
 
@@ -38,35 +39,50 @@ ASSETS = (
         "symbol": "XAU/CNY",
         "unit": "人民币/克",
         "source": "swissquote",
+        "accent": "#D99A20",
+        "price_prefix": "¥",
+        "price_suffix": "/克",
     },
     {
         "name": "BTC",
         "symbol": "BTC-USD",
         "unit": "USD",
         "source": "yahoo",
+        "accent": "#E77817",
+        "price_prefix": "$",
+        "price_suffix": "USD",
     },
     {
         "name": "ETH",
         "symbol": "ETH-USD",
         "unit": "USD",
         "source": "yahoo",
+        "accent": "#5576C5",
+        "price_prefix": "$",
+        "price_suffix": "USD",
     },
     {
         "name": "纳斯达克 QQQ",
         "symbol": "QQQ",
         "unit": "USD",
         "source": "yahoo",
+        "accent": "#245B8A",
+        "price_prefix": "$",
+        "price_suffix": "USD",
     },
     {
         "name": "KOID ETF",
         "symbol": "KOID",
         "unit": "USD",
         "source": "yahoo",
+        "accent": "#16857A",
+        "price_prefix": "$",
+        "price_suffix": "USD",
     },
 )
 
 
-def send_notification(token, title, content, template="markdown"):
+def send_notification(token, title, content, template="html"):
     response = requests.post(
         PUSHPLUS_API,
         json={
@@ -257,46 +273,82 @@ def _format_quote_status(quote):
     return f"{status}；行情 {quote_time.strftime('%m-%d %H:%M')}"
 
 
+def _status_style(status):
+    if status == "交易中":
+        return "background:#EAF7EF;color:#18794E;"
+    if status in ("盘前", "盘后"):
+        return "background:#FFF4DD;color:#9A6500;"
+    if status.startswith("闭市"):
+        return "background:#EEF1F5;color:#5B6573;"
+    return "background:#EAF2FA;color:#245B8A;"
+
+
+def _build_asset_card(asset, quote, error=None):
+    name = escape(asset["name"])
+    symbol = escape(asset["symbol"])
+    accent = asset["accent"]
+
+    if not quote or quote.get("price") is None:
+        reason = escape(_format_error(error or "未返回有效价格"))
+        return f"""
+<div style="background:#FFFFFF;border:1px solid #E8ECF1;border-left:4px solid #D95555;border-radius:12px;padding:14px 15px;margin:0 0 10px 0;box-shadow:0 2px 8px rgba(15,39,68,0.05);">
+  <div style="line-height:24px;overflow:hidden;">
+    <span style="font-size:16px;font-weight:700;color:#172B3F;">{name}</span>
+    <span style="float:right;font-size:12px;font-weight:600;background:#FDECEC;color:#B43C3C;border-radius:999px;padding:1px 9px;">异常</span>
+  </div>
+  <div style="font-size:22px;line-height:32px;font-weight:700;color:#B43C3C;margin-top:7px;">获取失败</div>
+  <div style="font-size:12px;line-height:19px;color:#6B7785;margin-top:3px;">{symbol} · {reason}</div>
+</div>"""
+
+    status = quote.get("market_status") or "最新可用"
+    status_label = escape(status)
+    status_style = _status_style(status)
+    quote_status = escape(_format_quote_status(quote))
+    price = escape(format_price(quote["price"]))
+    prefix = escape(asset["price_prefix"])
+    suffix = escape(asset["price_suffix"])
+
+    return f"""
+<div style="background:#FFFFFF;border:1px solid #E8ECF1;border-left:4px solid {accent};border-radius:12px;padding:14px 15px;margin:0 0 10px 0;box-shadow:0 2px 8px rgba(15,39,68,0.05);">
+  <div style="line-height:24px;overflow:hidden;">
+    <span style="font-size:16px;font-weight:700;color:#172B3F;">{name}</span>
+    <span style="float:right;font-size:12px;font-weight:600;{status_style}border-radius:999px;padding:1px 9px;">{status_label}</span>
+  </div>
+  <div style="font-size:27px;line-height:38px;font-weight:750;color:#102A43;letter-spacing:-0.4px;margin-top:5px;">{prefix}{price}<span style="font-size:12px;font-weight:500;color:#7B8794;letter-spacing:0;margin-left:6px;">{suffix}</span></div>
+  <div style="font-size:12px;line-height:19px;color:#6B7785;margin-top:2px;">{symbol} · {quote_status}</div>
+</div>"""
+
+
 def build_content(quotes, errors, now):
-    rows = []
+    cards = []
     failed_assets = []
 
     for asset in ASSETS:
         quote = quotes.get(asset["symbol"])
         if not quote or quote.get("price") is None:
             failed_assets.append(asset)
-            rows.append(
-                f"| {asset['name']} | {asset['symbol']} | **获取失败** | "
-                f"{asset['unit']} | -- |"
-            )
+            cards.append(_build_asset_card(asset, quote, errors.get(asset["symbol"])))
             continue
 
-        rows.append(
-            f"| {asset['name']} | {asset['symbol']} | {format_price(quote['price'])} | "
-            f"{asset['unit']} | {_format_quote_status(quote)} |"
-        )
+        cards.append(_build_asset_card(asset, quote))
 
-    status = ""
+    alert = ""
     if len(failed_assets) == len(ASSETS):
-        status = "\n\n**本次所有行情均获取失败，请检查行情源或网络状态。**"
+        alert = """
+<div style="background:#FDECEC;color:#9E2F2F;border-radius:10px;padding:10px 12px;margin:0 0 10px 0;font-size:13px;line-height:20px;font-weight:600;">本次所有行情均获取失败，请检查行情源或网络状态。</div>"""
 
-    failure_details = []
-    for asset in failed_assets:
-        reason = _format_error(errors.get(asset["symbol"], "未返回有效价格"))
-        failure_details.append(f"- {asset['name']}（{asset['symbol']}）：{reason}")
-    if failure_details:
-        status += "\n\n### 获取失败详情\n\n" + "\n".join(failure_details)
-
-    return f"""## 3小时行情通知
-
-**推送时间**：{now.astimezone(BEIJING_TZ).strftime('%Y-%m-%d %H:%M:%S')}（北京时间）
-
-| 资产 | 代码 | 最新价格 | 计价货币/单位 | 状态/行情时间 |
-| --- | --- | ---: | --- | --- |
-{chr(10).join(rows)}
-
-> 数据源：黄金由 Swissquote XAU/USD 中间价及 Yahoo Finance USD/CNY 汇率换算；其余为 Yahoo Finance 最新可用行情。{status}
-"""
+    push_time = now.astimezone(BEIJING_TZ).strftime("%Y年%m月%d日 %H:%M")
+    return f"""
+<div style="max-width:560px;margin:0 auto;padding:4px 2px 18px 2px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;color:#172B3F;background:#F7F9FB;">
+  <div style="background:#102A43;border-radius:14px;padding:16px 17px;margin:0 0 12px 0;box-shadow:0 5px 16px rgba(16,42,67,0.16);">
+    <div style="font-size:11px;line-height:16px;font-weight:700;letter-spacing:1.6px;color:#F2C15F;">3小时行情通知</div>
+    <div style="font-size:23px;line-height:32px;font-weight:750;color:#FFFFFF;margin-top:2px;">市场速览</div>
+    <div style="font-size:12px;line-height:18px;color:#CBD7E3;margin-top:4px;">{push_time} · 北京时间</div>
+  </div>
+  {alert}
+  {''.join(cards)}
+  <div style="font-size:11px;line-height:18px;color:#8A96A3;padding:5px 8px 0 8px;">黄金：Swissquote XAU/USD + Yahoo Finance USD/CNY<br>其他资产：Yahoo Finance 最新可用行情</div>
+</div>"""
 
 
 def main():
