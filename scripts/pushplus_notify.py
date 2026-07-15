@@ -82,15 +82,19 @@ ASSETS = (
 )
 
 
-def send_notification(token, title, content, template="html"):
+def send_notification(token, title, content, template="html", topic=None):
+    payload = {
+        "token": token,
+        "title": title,
+        "content": content,
+        "template": template,
+    }
+    if topic:
+        payload["topic"] = topic
+
     response = requests.post(
         PUSHPLUS_API,
-        json={
-            "token": token,
-            "title": title,
-            "content": content,
-            "template": template,
-        },
+        json=payload,
         timeout=REQUEST_TIMEOUT_SECONDS,
     )
     response.raise_for_status()
@@ -357,13 +361,14 @@ def main():
         print("错误: 未设置 PUSHPLUS_TOKEN", file=sys.stderr)
         return 1
 
+    topic = os.environ.get("PUSHPLUS_TOPIC")
     now = datetime.now(BEIJING_TZ)
     title = f"3小时行情通知 - {now.strftime('%m月%d日 %H:%M')}"
     quotes, errors = fetch_market_quotes()
     content = build_content(quotes, errors, now)
 
     try:
-        send_notification(token, title, content)
+        send_notification(token, title, content, topic=topic)
     except (requests.RequestException, RuntimeError) as exc:
         print(f"推送失败: {exc}", file=sys.stderr)
         return 1

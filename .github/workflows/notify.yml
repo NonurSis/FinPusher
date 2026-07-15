@@ -30,4 +30,5 @@ jobs:
       - name: Send notification
         env:
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          PUSHPLUS_TOPIC: ${{ secrets.PUSHPLUS_TOPIC }}
         run: python scripts/pushplus_notify.py

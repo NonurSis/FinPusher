@@ -215,6 +215,17 @@ class NotificationTests(unittest.TestCase):
         response.raise_for_status.assert_called_once_with()
 
     @patch.object(notifier.requests, "post")
+    def test_send_notification_includes_topic_for_group(self, post):
+        response = Mock()
+        response.json.return_value = {"code": 200, "msg": "success"}
+        post.return_value = response
+
+        notifier.send_notification("token", "title", "content", topic="market-group")
+
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["topic"], "market-group")
+
+    @patch.object(notifier.requests, "post")
     def test_send_notification_raises_when_pushplus_rejects(self, post):
         response = Mock()
         response.json.return_value = {"code": 500, "msg": "invalid token"}
@@ -238,6 +249,19 @@ class MainTests(unittest.TestCase):
         self.assertEqual(result, 0)
         send.assert_called_once()
         self.assertIn("本次所有行情均获取失败", send.call_args.args[2])
+
+    @patch.object(notifier, "send_notification")
+    @patch.object(notifier, "fetch_market_quotes", return_value=(successful_quotes(), {}))
+    def test_main_passes_group_topic_from_environment(self, _fetch_quotes, send):
+        with patch.dict(
+            notifier.os.environ,
+            {"PUSHPLUS_TOKEN": "test-token", "PUSHPLUS_TOPIC": "market-group"},
+            clear=True,
+        ):
+            result = notifier.main()
+
+        self.assertEqual(result, 0)
+        self.assertEqual(send.call_args.kwargs["topic"], "market-group")
 
     @patch.object(notifier, "send_notification", side_effect=RuntimeError("rejected"))
     @patch.object(notifier, "fetch_market_quotes", return_value=(successful_quotes(), {}))
@@ -267,6 +291,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("workflow_dispatch:", workflow)
         self.assertIn("python -m pip install -r requirements.txt", workflow)
         self.assertIn("python -m unittest discover -s tests -v", workflow)
+        self.assertIn("PUSHPLUS_TOPIC: ${{ secrets.PUSHPLUS_TOPIC }}", workflow)
 
 
 if __name__ == "__main__":
