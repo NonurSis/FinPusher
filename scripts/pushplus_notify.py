@@ -11,7 +11,10 @@ from html import escape
 import requests
 
 PUSHPLUS_API = "https://www.pushplus.plus/send"
-YAHOO_CHART_API = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+YAHOO_CHART_APIS = (
+    "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}",
+    "https://query2.finance.yahoo.com/v8/finance/chart/{symbol}",
+)
 SWISSQUOTE_GOLD_API = (
     "https://forex-data-feed.swissquote.com/public-quotes/"
     "bboquotes/instrument/XAU/USD"
@@ -139,18 +142,50 @@ def _market_session(current_period, now_timestamp=None):
     return "closed"
 
 
-def fetch_yahoo_quote(asset, now_timestamp=None):
-    response = requests.get(
-        YAHOO_CHART_API.format(symbol=asset["symbol"]),
-        params={"interval": "1m", "range": "1d", "includePrePost": "true"},
-        headers=REQUEST_HEADERS,
-        timeout=REQUEST_TIMEOUT_SECONDS,
+def _fetch_yahoo_chart(symbol):
+    one_minute = {"interval": "1m", "range": "1d", "includePrePost": "true"}
+    five_minutes = {"interval": "5m", "range": "5d", "includePrePost": "true"}
+    attempts = (
+        (YAHOO_CHART_APIS[0], one_minute),
+        (YAHOO_CHART_APIS[1], one_minute),
+        (YAHOO_CHART_APIS[0], five_minutes),
     )
-    response.raise_for_status()
-    chart = response.json().get("chart", {})
+    last_error = "未返回有效行情"
 
-    if chart.get("error"):
-        raise RuntimeError(chart["error"].get("description", "Yahoo Finance 行情错误"))
+    for api, params in attempts:
+        try:
+            response = requests.get(
+                api.format(symbol=symbol),
+                params=params,
+                headers=REQUEST_HEADERS,
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except requests.HTTPError as exc:
+            status_code = exc.response.status_code if exc.response is not None else None
+            last_error = f"HTTP {status_code}" if status_code else "HTTP 请求异常"
+            continue
+        except requests.RequestException as exc:
+            last_error = exc.__class__.__name__
+            continue
+        except ValueError:
+            last_error = "响应格式异常"
+            continue
+
+        chart = payload.get("chart", {}) if isinstance(payload, dict) else {}
+        if chart.get("error"):
+            last_error = chart["error"].get("description", "行情接口返回错误")
+            continue
+        if chart.get("result"):
+            return chart
+        last_error = "未返回有效行情"
+
+    raise RuntimeError(f"Yahoo Finance 请求失败（{last_error}）")
+
+
+def fetch_yahoo_quote(asset, now_timestamp=None):
+    chart = _fetch_yahoo_chart(asset["symbol"])
 
     results = chart.get("result") or []
     if not results:

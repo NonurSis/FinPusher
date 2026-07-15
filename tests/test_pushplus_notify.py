@@ -191,6 +191,38 @@ class QuoteTests(unittest.TestCase):
         self.assertEqual(quote["timestamp"], 350)
         self.assertEqual(quote["market_status"], "盘后")
 
+    @patch.object(notifier.requests, "get")
+    def test_yahoo_retries_alternate_endpoint_after_http_error(self, get):
+        failed_response = Mock(status_code=400)
+        failed_response.raise_for_status.side_effect = notifier.requests.HTTPError(
+            "bad request", response=failed_response
+        )
+        successful_response = Mock()
+        successful_response.json.return_value = {
+            "chart": {
+                "result": [
+                    {
+                        "meta": {
+                            "currency": "USD",
+                            "regularMarketPrice": 39.2,
+                            "regularMarketTime": 350,
+                        },
+                        "timestamp": [350],
+                        "indicators": {"quote": [{"close": [39.2]}]},
+                    }
+                ],
+                "error": None,
+            }
+        }
+        get.side_effect = [failed_response, successful_response]
+
+        quote = notifier.fetch_yahoo_quote(notifier.ASSETS[4])
+
+        self.assertEqual(quote["price"], 39.2)
+        self.assertEqual(get.call_count, 2)
+        self.assertIn("query1.finance.yahoo.com", get.call_args_list[0].args[0])
+        self.assertIn("query2.finance.yahoo.com", get.call_args_list[1].args[0])
+
 
 class NotificationTests(unittest.TestCase):
     @patch.object(notifier.requests, "post")
