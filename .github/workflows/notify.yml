@@ -2,8 +2,10 @@ name: PushPlus Notify
 
 on:
   schedule:
-    # GitHub Actions 使用 UTC；每 3 小时执行一次。
-    - cron: '0 */3 * * *'
+    # GitHub Actions 使用 UTC；对应北京时间 02/05/08/11/14/17/20 点。
+    - cron: '0 0,3,6,9,12,18,21 * * *'
+    # 北京时间 23:00，推送完成后留存当天最后一次价格。
+    - cron: '0 15 * * *'
 
   # 允许手动运行（方便测试）
   workflow_dispatch:
@@ -27,8 +29,29 @@ jobs:
       - name: Run tests
         run: python -m unittest discover -s tests -v
 
+      - name: Resolve baseline dates
+        id: baseline-dates
+        env:
+          TZ: Asia/Shanghai
+        run: |
+          echo "today=$(date +%F)" >> "$GITHUB_OUTPUT"
+          echo "yesterday=$(date -d yesterday +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore yesterday baseline
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/finpusher-baselines/${{ steps.baseline-dates.outputs.yesterday }}.json
+          key: ${{ runner.os }}-finpusher-baseline-${{ steps.baseline-dates.outputs.yesterday }}
+
       - name: Send notification
         env:
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
           PUSHPLUS_TOPIC: ${{ secrets.PUSHPLUS_TOPIC }}
         run: python scripts/pushplus_notify.py
+
+      - name: Save today's final baseline
+        if: github.event_name == 'schedule' && github.event.schedule == '0 15 * * *'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/finpusher-baselines/${{ steps.baseline-dates.outputs.today }}.json
+          key: ${{ runner.os }}-finpusher-baseline-${{ steps.baseline-dates.outputs.today }}

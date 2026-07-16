@@ -1,6 +1,9 @@
+import json
+import tempfile
 import unittest
 from datetime import datetime
 from decimal import Decimal
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from scripts import pushplus_notify as notifier
@@ -68,6 +71,73 @@ class ContentTests(unittest.TestCase):
 
         self.assertNotIn("<script>", content)
         self.assertIn("&lt;script&gt;", content)
+
+    def test_content_displays_positive_and_negative_changes(self):
+        baseline = {
+            "XAU/CNY": Decimal("900.00"),
+            "BTC-USD": Decimal("125000.00"),
+        }
+
+        content = notifier.build_content(successful_quotes(), {}, self.now, baseline)
+
+        self.assertIn("+¥33.21", content)
+        self.assertIn("+3.69%", content)
+        self.assertIn("-$4,654.33", content)
+        self.assertIn("-3.72%", content)
+        self.assertIn("color:#D64545", content)
+        self.assertIn("color:#00856A", content)
+        self.assertNotIn("昨日 23:00", content)
+
+    def test_content_marks_assets_without_yesterday_baseline(self):
+        content = notifier.build_content(successful_quotes(), {}, self.now, {})
+
+        self.assertEqual(content.count(">--</div>"), len(notifier.ASSETS))
+
+    def test_zero_baseline_is_treated_as_unavailable(self):
+        content = notifier.build_content(
+            successful_quotes(), {}, self.now, {"BTC-USD": Decimal("0")}
+        )
+
+        self.assertIn(">--</div>", content)
+
+
+class BaselineTests(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 7, 16, 14, 30, tzinfo=notifier.BEIJING_TZ)
+
+    def test_snapshot_is_saved_for_current_beijing_date(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = notifier.save_daily_snapshot(successful_quotes(), self.now, directory)
+            payload = json.loads(Path(path).read_text(encoding="utf-8"))
+
+        self.assertEqual(path.name, "2026-07-16.json")
+        self.assertEqual(payload["date"], "2026-07-16")
+        self.assertEqual(payload["prices"]["XAU/CNY"], "933.21")
+        self.assertEqual(len(payload["prices"]), len(notifier.ASSETS))
+
+    def test_previous_day_snapshot_is_loaded_as_decimals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "2026-07-15.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "date": "2026-07-15",
+                        "captured_at": "2026-07-15T23:00:00+08:00",
+                        "prices": {"BTC-USD": "120000.25", "KOID": "invalid"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            baseline = notifier.load_previous_baseline(self.now, directory)
+
+        self.assertEqual(baseline, {"BTC-USD": Decimal("120000.25")})
+
+    def test_missing_previous_day_snapshot_returns_empty_baseline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = notifier.load_previous_baseline(self.now, directory)
+
+        self.assertEqual(baseline, {})
 
 
 class QuoteTests(unittest.TestCase):
@@ -268,9 +338,13 @@ class NotificationTests(unittest.TestCase):
 
 
 class MainTests(unittest.TestCase):
+    @patch.object(notifier, "save_daily_snapshot")
+    @patch.object(notifier, "load_previous_baseline", return_value={})
     @patch.object(notifier, "send_notification")
     @patch.object(notifier, "fetch_market_quotes")
-    def test_main_still_sends_when_all_quotes_fail(self, fetch_quotes, send):
+    def test_main_still_sends_when_all_quotes_fail(
+        self, fetch_quotes, send, _load_baseline, save_snapshot
+    ):
         errors = {asset["symbol"]: "offline" for asset in notifier.ASSETS}
         fetch_quotes.return_value = ({}, errors)
         send.return_value = {"code": 200}
@@ -281,10 +355,15 @@ class MainTests(unittest.TestCase):
         self.assertEqual(result, 0)
         send.assert_called_once()
         self.assertIn("本次所有行情均获取失败", send.call_args.args[2])
+        save_snapshot.assert_called_once()
 
+    @patch.object(notifier, "save_daily_snapshot")
+    @patch.object(notifier, "load_previous_baseline", return_value={})
     @patch.object(notifier, "send_notification")
     @patch.object(notifier, "fetch_market_quotes", return_value=(successful_quotes(), {}))
-    def test_main_passes_group_topic_from_environment(self, _fetch_quotes, send):
+    def test_main_passes_group_topic_from_environment(
+        self, _fetch_quotes, send, _load_baseline, _save_snapshot
+    ):
         with patch.dict(
             notifier.os.environ,
             {"PUSHPLUS_TOKEN": "test-token", "PUSHPLUS_TOPIC": "market-group"},
@@ -295,13 +374,18 @@ class MainTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(send.call_args.kwargs["topic"], "market-group")
 
+    @patch.object(notifier, "save_daily_snapshot")
+    @patch.object(notifier, "load_previous_baseline", return_value={})
     @patch.object(notifier, "send_notification", side_effect=RuntimeError("rejected"))
     @patch.object(notifier, "fetch_market_quotes", return_value=(successful_quotes(), {}))
-    def test_main_returns_failure_when_pushplus_rejects(self, _fetch_quotes, _send):
+    def test_main_returns_failure_when_pushplus_rejects(
+        self, _fetch_quotes, _send, _load_baseline, save_snapshot
+    ):
         with patch.dict(notifier.os.environ, {"PUSHPLUS_TOKEN": "test-token"}):
             result = notifier.main()
 
         self.assertEqual(result, 1)
+        save_snapshot.assert_not_called()
 
     def test_main_requires_pushplus_token(self):
         with patch.dict(notifier.os.environ, {}, clear=True):
@@ -309,7 +393,7 @@ class MainTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
-    def test_workflow_runs_every_three_hours_and_supports_manual_dispatch(self):
+    def test_workflow_runs_every_three_hours_and_persists_daily_baseline(self):
         workflow_path = notifier.os.path.join(
             notifier.os.path.dirname(notifier.os.path.dirname(__file__)),
             ".github",
@@ -319,11 +403,17 @@ class WorkflowTests(unittest.TestCase):
         with open(workflow_path, encoding="utf-8") as workflow_file:
             workflow = workflow_file.read()
 
-        self.assertIn("cron: '0 */3 * * *'", workflow)
+        self.assertIn("cron: '0 0,3,6,9,12,18,21 * * *'", workflow)
+        self.assertIn("cron: '0 15 * * *'", workflow)
         self.assertIn("workflow_dispatch:", workflow)
         self.assertIn("python -m pip install -r requirements.txt", workflow)
         self.assertIn("python -m unittest discover -s tests -v", workflow)
         self.assertIn("PUSHPLUS_TOPIC: ${{ secrets.PUSHPLUS_TOPIC }}", workflow)
+        self.assertIn("uses: actions/cache/restore@v4", workflow)
+        self.assertIn("uses: actions/cache/save@v4", workflow)
+        self.assertIn("outputs.yesterday }}.json", workflow)
+        self.assertIn("outputs.today }}.json", workflow)
+        self.assertIn("github.event.schedule == '0 15 * * *'", workflow)
 
 
 if __name__ == "__main__":
