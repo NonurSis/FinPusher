@@ -25,6 +25,7 @@ REQUEST_TIMEOUT_SECONDS = 15
 QUOTE_FRESHNESS_SECONDS = 30 * 60
 TROY_OUNCE_GRAMS = Decimal("31.1034768")
 DEFAULT_BASELINE_DIR = ".cache/finpusher-baselines"
+BASELINE_FILENAME = "latest.json"
 USD_CNY_ASSET = {"symbol": "CNY=X", "unit": "CNY"}
 MARKET_STATUS_LABELS = {
     "pre": "盘前",
@@ -302,34 +303,32 @@ def format_price(value):
     return f"{decimal_value:,.2f}"
 
 
-def _baseline_path(date_value, baseline_dir=None):
+def _baseline_path(baseline_dir=None):
     directory = Path(
         baseline_dir or os.environ.get("FINPUSHER_BASELINE_DIR", DEFAULT_BASELINE_DIR)
     )
-    return directory / f"{date_value.isoformat()}.json"
+    return directory / BASELINE_FILENAME
 
 
-def load_previous_baseline(now, baseline_dir=None):
-    previous_date = now.astimezone(BEIJING_TZ).date() - timedelta(days=1)
-    path = _baseline_path(previous_date, baseline_dir)
-
+def load_previous_baseline(baseline_dir=None):
+    path = _baseline_path(baseline_dir)
     try:
         with path.open(encoding="utf-8") as baseline_file:
             payload = json.load(baseline_file)
     except FileNotFoundError:
-        print(f"昨日行情基准不存在: {path}")
+        print(f"上次行情基准不存在: {path}")
         return {}
     except (OSError, ValueError, json.JSONDecodeError) as exc:
-        print(f"昨日行情基准读取失败 [{path}]: {exc}")
+        print(f"上次行情基准读取失败 [{path}]: {exc}")
         return {}
 
-    if not isinstance(payload, dict) or payload.get("date") != previous_date.isoformat():
-        print(f"昨日行情基准格式异常: {path}")
+    if not isinstance(payload, dict):
+        print(f"上次行情基准格式异常: {path}")
         return {}
 
     prices = payload.get("prices")
     if not isinstance(prices, dict):
-        print(f"昨日行情基准缺少价格数据: {path}")
+        print(f"上次行情基准缺少价格数据: {path}")
         return {}
 
     baseline = {}
@@ -341,13 +340,13 @@ def load_previous_baseline(now, baseline_dir=None):
         if price.is_finite() and price > 0:
             baseline[symbol] = price
 
-    print(f"已加载昨日行情基准: {path}（{len(baseline)} 项）")
+    print(f"已加载上次行情基准: {path}（{len(baseline)} 项）")
     return baseline
 
 
-def save_daily_snapshot(quotes, now, baseline_dir=None):
+def save_latest_snapshot(quotes, now, baseline_dir=None):
     current_date = now.astimezone(BEIJING_TZ).date()
-    path = _baseline_path(current_date, baseline_dir)
+    path = _baseline_path(baseline_dir)
     prices = {}
 
     for asset in ASSETS:
@@ -372,7 +371,7 @@ def save_daily_snapshot(quotes, now, baseline_dir=None):
         json.dump(payload, snapshot_file, ensure_ascii=False, indent=2)
         snapshot_file.write("\n")
     temporary_path.replace(path)
-    print(f"已生成当日行情快照: {path}（{len(prices)} 项）")
+    print(f"已生成本次行情快照: {path}（{len(prices)} 项）")
     return path
 
 
@@ -513,7 +512,7 @@ def build_content(quotes, errors, now, baseline_prices=None):
     return f"""
 <div style="width:100%;max-width:560px;box-sizing:border-box;margin:0 auto;padding:4px 2px 18px 2px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;color:#172B3F;background:#F7F9FB;">
   <div style="width:100%;box-sizing:border-box;background:#102A43;border-radius:14px;padding:16px 17px;margin:0 0 12px 0;box-shadow:0 5px 16px rgba(16,42,67,0.16);">
-    <div style="font-size:11px;line-height:16px;font-weight:700;letter-spacing:1.6px;color:#F2C15F;">3小时行情通知</div>
+    <div style="font-size:11px;line-height:16px;font-weight:700;letter-spacing:1.6px;color:#F2C15F;">每日行情通知</div>
     <div style="font-size:23px;line-height:32px;font-weight:750;color:#FFFFFF;margin-top:2px;">市场速览</div>
     <div style="font-size:12px;line-height:18px;color:#CBD7E3;margin-top:4px;">{push_time} · 北京时间</div>
   </div>
@@ -531,14 +530,14 @@ def main():
 
     topic = os.environ.get("PUSHPLUS_TOPIC")
     now = datetime.now(BEIJING_TZ)
-    title = f"3小时行情通知 - {now.strftime('%m月%d日 %H:%M')}"
-    baseline_prices = load_previous_baseline(now)
+    title = f"每日行情通知 - {now.strftime('%m月%d日 %H:%M')}"
+    baseline_prices = load_previous_baseline()
     quotes, errors = fetch_market_quotes()
     content = build_content(quotes, errors, now, baseline_prices)
 
     try:
         send_notification(token, title, content, topic=topic)
-        save_daily_snapshot(quotes, now)
+        save_latest_snapshot(quotes, now)
     except (requests.RequestException, RuntimeError) as exc:
         print(f"推送失败: {exc}", file=sys.stderr)
         return 1
